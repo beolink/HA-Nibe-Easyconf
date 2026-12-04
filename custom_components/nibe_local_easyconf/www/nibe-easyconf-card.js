@@ -23,9 +23,11 @@
  *      Home Assistant's entity domain: heating, hot water, operation, fans and
  *      pumps. Reading a setting off a list and then hunting for it in a dialog
  *      is what this page existed to avoid.
- *   3. **Performance.** Graphs, built from Home Assistant's own history and
- *      statistics cards through `loadCardHelpers`. They are a bonus: if that
- *      ever goes away the tab hides itself and the rest still works.
+ *   3. **Performance.** Graphs the page draws itself, from the recorder's
+ *      history and long-term statistics over the websocket: a day of
+ *      readings as lines, a month of counters as bars, one axis per unit.
+ *      Nothing in them needs a dashboard to have been loaded in the tab,
+ *      which is where Home Assistant's own cards fell short (PR #2).
  *   4. **All values.** The full list with the filter, each row with its
  *      explanation, as before.
  *
@@ -79,6 +81,8 @@ const TEXT = {
     graphEnergy: "Energi per dygn",
     graphCop: "Värmefaktor per dygn",
     noControls: "Inget styrbart värde är påslaget.",
+    graphNoData: "Ingen historik att visa ännu.",
+    graphError: "Graferna kunde inte hämtas.",
     explain: "Förklaring",
   },
   de: {
@@ -113,6 +117,8 @@ const TEXT = {
     graphEnergy: "Energie pro Tag",
     graphCop: "Leistungszahl pro Tag",
     noControls: "Kein steuerbarer Wert ist eingeschaltet.",
+    graphNoData: "Noch keine Historie.",
+    graphError: "Die Diagramme konnten nicht geladen werden.",
     explain: "Erklärung",
   },
   fr: {
@@ -147,6 +153,8 @@ const TEXT = {
     graphEnergy: "Énergie par jour",
     graphCop: "Coefficient de performance par jour",
     noControls: "Aucune valeur réglable n'est activée.",
+    graphNoData: "Pas encore d'historique.",
+    graphError: "Impossible de charger les graphiques.",
     explain: "Explication",
   },
   en: {
@@ -181,6 +189,8 @@ const TEXT = {
     graphEnergy: "Energy per day",
     graphCop: "Coefficient of performance, daily",
     noControls: "No writable value is switched on.",
+    graphNoData: "No history to show yet.",
+    graphError: "The graphs could not be fetched.",
     explain: "Explanation",
   },
 };
@@ -558,27 +568,324 @@ function structureOf(rows) {
   return rows.map((row) => row.entityId + (row.description ? "!" : "")).join(",");
 }
 
-/** A graph as a Home Assistant card configuration. Counters are drawn from the
- *  long-term statistics, which is the only place a year of them survives; the
- *  rest come from the recorder's own history. */
-function graphConfig(graph, text) {
+/** The windows the graphs cover: a day of readings from the recorder's
+ *  history, and a month of its long-term statistics, which is the only place
+ *  a month of counters survives. */
+const HISTORY_HOURS = 24;
+const STATISTICS_DAYS = 30;
+//: How long a fetched window is kept before it is asked for again.
+const HISTORY_REFRESH_MS = 5 * 60 * 1000;
+const STATISTICS_REFRESH_MS = 30 * 60 * 1000;
+
+//: Six colours that stay apart in light and dark themes and for most colour
+//: vision; a seventh series starts over.
+const SERIES_COLORS = ["#4269d0", "#efb118", "#ff725c", "#6cc5b0", "#3ca951", "#9c6bd6"];
+
+/** What a graph asks the recorder for, as the frontend's own cards ask it.
+ *  Counters come from the statistics, a value per day; the rest from the
+ *  history, compressed to state and time. */
+function graphRequest(graph, now) {
+  const end = new Date(now);
   if (graph.statistic) {
+    const start = new Date(now);
+    start.setHours(0, 0, 0, 0);
+    start.setDate(start.getDate() - (STATISTICS_DAYS - 1));
     return {
-      type: "statistics-graph",
-      title: text[graph.title],
-      entities: graph.entities,
+      type: "recorder/statistics_during_period",
+      start_time: start.toISOString(),
+      end_time: end.toISOString(),
+      statistic_ids: graph.entities,
       period: "day",
-      days_to_show: 30,
-      stat_types: [graph.statistic],
-      chart_type: graph.statistic === "change" ? "bar" : "line",
+      types: [graph.statistic],
     };
   }
   return {
-    type: "history-graph",
-    title: text[graph.title],
-    hours_to_show: 24,
-    entities: graph.entities,
+    type: "history/history_during_period",
+    start_time: new Date(now - HISTORY_HOURS * 3600 * 1000).toISOString(),
+    end_time: end.toISOString(),
+    entity_ids: graph.entities,
+    minimal_response: true,
+    no_attributes: true,
+    significant_changes_only: false,
   };
+}
+
+/** The span a graph's axis covers, in ms, for the request made at `now`. */
+function graphWindow(graph, now) {
+  if (graph.statistic) {
+    const start = new Date(now);
+    start.setHours(0, 0, 0, 0);
+    start.setDate(start.getDate() - (STATISTICS_DAYS - 1));
+    const end = new Date(now);
+    end.setHours(24, 0, 0, 0);
+    return { start: start.getTime(), end: end.getTime() };
+  }
+  return { start: now - HISTORY_HOURS * 3600 * 1000, end: now };
+}
+
+function timestampMs(value) {
+  if (typeof value === "number") return value > 1e12 ? value : value * 1000;
+  return Date.parse(value || "");
+}
+
+/** A series from the history's answer: (time, value) pairs in ms, in order,
+ *  numbers only. The compressed form carries `s` and `lc`, with `lu` only when
+ *  it differs; the full form `state` and `last_updated` as text. */
+function historySeries(answer, entityId) {
+  const rows = (answer && answer[entityId]) || [];
+  const points = [];
+  for (const row of rows) {
+    if (!row) continue;
+    const value = Number(row.s !== undefined ? row.s : row.state);
+    if (!Number.isFinite(value)) continue;
+    const stamp = row.lu !== undefined ? row.lu : row.lc !== undefined ? row.lc : row.last_updated;
+    const when = timestampMs(stamp);
+    if (!Number.isFinite(when)) continue;
+    points.push({ t: when, v: value });
+  }
+  return points.sort((a, b) => a.t - b.t);
+}
+
+/** A series from the statistics' answer: one point per period, at its start. */
+function statisticsSeries(answer, statisticId, type) {
+  const rows = (answer && answer[statisticId]) || [];
+  const points = [];
+  for (const row of rows) {
+    if (!row || row[type] === null || row[type] === undefined) continue;
+    const value = Number(row[type]);
+    const when = timestampMs(row.start);
+    if (!Number.isFinite(value) || !Number.isFinite(when)) continue;
+    points.push({ t: when, v: value });
+  }
+  return points.sort((a, b) => a.t - b.t);
+}
+
+/** A value axis on round numbers: the range padded out to a step of 1, 2 or 5
+ *  times a power of ten, with about `count` ticks. A flat series gets a band
+ *  around its value rather than an axis of no height. */
+function niceScale(low, high, count = 5) {
+  if (!Number.isFinite(low) || !Number.isFinite(high)) return { min: 0, max: 1, ticks: [0, 1] };
+  if (low === high) {
+    low -= 1;
+    high += 1;
+  }
+  const rough = (high - low) / Math.max(1, count - 1);
+  const power = Math.pow(10, Math.floor(Math.log10(rough)));
+  const step = [1, 2, 5, 10].map((m) => m * power).find((s) => s >= rough) || 10 * power;
+  const min = Math.floor(low / step) * step;
+  const max = Math.ceil(high / step) * step;
+  const ticks = [];
+  for (let v = min; v <= max + step / 2; v += step) ticks.push(Number(v.toFixed(10)));
+  return { min, max, ticks };
+}
+
+function pad2(n) {
+  return String(n).padStart(2, "0");
+}
+
+/** Marks along the time axis on round local times: whole hours over a day,
+ *  midnights over a month, labelled HH:00 and D/M. */
+function timeTicks(start, end) {
+  const ticks = [];
+  const span = end - start;
+  if (span <= 2 * 24 * 3600 * 1000) {
+    const every = span > 12 * 3600 * 1000 ? 4 : 2;
+    const first = new Date(start);
+    first.setMinutes(0, 0, 0);
+    for (let d = first; d.getTime() <= end; d = new Date(d.getTime() + 3600 * 1000)) {
+      if (d.getTime() >= start && d.getHours() % every === 0) {
+        ticks.push({ t: d.getTime(), label: `${pad2(d.getHours())}:00` });
+      }
+    }
+    return ticks;
+  }
+  const days = span / (24 * 3600 * 1000);
+  const every = days > 20 ? 5 : days > 10 ? 2 : 1;
+  const first = new Date(start);
+  first.setHours(0, 0, 0, 0);
+  let index = 0;
+  for (let d = first; d.getTime() <= end; d = new Date(d.getFullYear(), d.getMonth(), d.getDate() + 1)) {
+    if (d.getTime() >= start) {
+      if (index % every === 0) ticks.push({ t: d.getTime(), label: `${d.getDate()}/${d.getMonth() + 1}` });
+      index += 1;
+    }
+  }
+  return ticks;
+}
+
+//: Decimals a reading is read to, by unit; anything else goes by its size.
+const DECIMALS = { "°C": 1, "%": 0, "Hz": 1, "DM": 0, "kWh": 1, "kW": 2, "W": 0, "h": 0, "A": 1 };
+
+/** A number the way a reading is shown: to the decimals its unit is read to,
+ *  else whole above a hundred, one decimal above ten, two below. */
+function formatNumber(value, unit) {
+  if (!Number.isFinite(value)) return "";
+  const size = Math.abs(value);
+  const decimals = unit in DECIMALS ? DECIMALS[unit] : size >= 100 ? 0 : size >= 10 ? 1 : 2;
+  const text = value.toFixed(decimals);
+  return unit ? `${text} ${unit}` : text;
+}
+
+/** An axis label: as many decimals as the step between ticks needs. */
+function formatTick(value, step, unit) {
+  const stepText = String(Number(step.toFixed(10)));
+  const decimals = stepText.includes(".") ? Math.min(3, stepText.split(".")[1].length) : 0;
+  const text = value.toFixed(decimals);
+  return unit ? `${text} ${unit}` : text;
+}
+
+function escapeXml(text) {
+  return String(text).replace(/[<>&"']/g, (c) => (
+    { "<": "&lt;", ">": "&gt;", "&": "&amp;", '"': "&quot;", "'": "&#39;" }[c]
+  ));
+}
+
+/** The chart, as SVG text. One panel per unit, stacked, sharing the time axis
+ *  at the bottom; lines for readings, bars side by side per day for counters;
+ *  a legend over each panel with the series' colour, name and last value,
+ *  wrapping to as many rows as it needs. Text and lines take the theme's
+ *  colour through currentColor; the series keep their own. Everything that
+ *  came from Home Assistant is escaped. */
+function chartSvg(spec) {
+  const width = Math.max(240, Math.round(spec.width || 600));
+  const panels = spec.panels.filter((panel) => panel.series.some((s) => s.points.length));
+  if (!panels.length) return "";
+  const right = 10;
+  const top = 4;
+  const bottom = 18;
+  const rowHeight = 16;
+  const panelHeight = spec.panelHeight || (panels.length > 1 ? 110 : 170);
+  const gap = 10;
+  const charWidth = 6.2;
+
+  // Lay every panel out first: its scale, its labels and its legend rows, so
+  // the left margin fits the widest label and the height the legends.
+  const layouts = panels.map((panel) => {
+    const bars = panel.series.some((s) => s.bars);
+    let low = Infinity;
+    let high = -Infinity;
+    for (const s of panel.series) {
+      for (const point of s.points) {
+        if (point.v < low) low = point.v;
+        if (point.v > high) high = point.v;
+      }
+    }
+    if (bars) {
+      low = Math.min(0, low);
+      high = Math.max(0, high);
+    }
+    const scale = niceScale(low, high, panelHeight >= 150 ? 6 : 4);
+    const step = scale.ticks.length > 1 ? scale.ticks[1] - scale.ticks[0] : 1;
+    const labels = scale.ticks.map((tick, index) =>
+      formatTick(tick, step, index === scale.ticks.length - 1 ? panel.unit : "")
+    );
+    const legend = panel.series.map((s) => {
+      const last = s.points.length ? s.points[s.points.length - 1].v : null;
+      const text = last === null ? s.name : `${s.name} ${formatNumber(last, panel.unit)}`;
+      return { text, color: s.color, width: 14 + text.length * charWidth + 12 };
+    });
+    return { panel, bars, scale, step, labels, legend };
+  });
+  const left = Math.max(
+    40,
+    8 + Math.max(...layouts.flatMap((l) => l.labels.map((label) => label.length))) * charWidth
+  );
+  const plotWidth = width - left - right;
+  for (const layout of layouts) {
+    let x = left;
+    let row = 0;
+    for (const item of layout.legend) {
+      if (x > left && x + item.width > width - right) {
+        row += 1;
+        x = left;
+      }
+      item.x = x;
+      item.row = row;
+      x += item.width;
+    }
+    layout.legendRows = row + 1;
+  }
+  const height =
+    top +
+    layouts.reduce((sum, l) => sum + l.legendRows * rowHeight + 2 + panelHeight, 0) +
+    (layouts.length - 1) * gap +
+    bottom;
+  const { start, end } = spec;
+  const x = (t) => left + ((t - start) / Math.max(1, end - start)) * plotWidth;
+  const parts = [
+    `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 ${width} ${height}" width="${width}" ` +
+      `height="${height}" role="img" aria-label="${escapeXml(spec.title || "")}" ` +
+      `style="color:var(--primary-text-color,#212121);font:11px sans-serif">`,
+  ];
+  let y0 = top;
+  let firstPlotTop = null;
+  for (const layout of layouts) {
+    const { panel, bars, scale, labels, legend } = layout;
+    const plotTop = y0 + layout.legendRows * rowHeight + 2;
+    if (firstPlotTop === null) firstPlotTop = plotTop;
+    const plotBottom = plotTop + panelHeight;
+    const y = (v) =>
+      plotBottom - ((v - scale.min) / Math.max(1e-9, scale.max - scale.min)) * panelHeight;
+    for (const item of legend) {
+      const ly = y0 + item.row * rowHeight + 12;
+      parts.push(
+        `<circle cx="${(item.x + 5).toFixed(1)}" cy="${ly - 4}" r="4" style="fill:${item.color}"/>` +
+          `<text x="${(item.x + 14).toFixed(1)}" y="${ly}" fill="currentColor" class="legend">` +
+          `${escapeXml(item.text)}</text>`
+      );
+    }
+    scale.ticks.forEach((tick, index) => {
+      const yy = y(tick).toFixed(1);
+      parts.push(
+        `<line x1="${left}" x2="${width - right}" y1="${yy}" y2="${yy}" stroke="currentColor" ` +
+          `stroke-opacity=".12"/>` +
+          `<text x="${left - 6}" y="${(y(tick) + 3.5).toFixed(1)}" text-anchor="end" ` +
+          `fill="currentColor" fill-opacity=".7">${escapeXml(labels[index])}</text>`
+      );
+    });
+    if (bars) {
+      const slot = plotWidth / Math.max(1, Math.round((end - start) / (24 * 3600 * 1000)));
+      const barWidth = (slot * 0.8) / panel.series.length;
+      panel.series.forEach((s, index) => {
+        for (const point of s.points) {
+          const bx = x(point.t) + slot * 0.1 + index * barWidth;
+          const barTop = Math.min(y(point.v), y(0));
+          const h = Math.abs(y(point.v) - y(0));
+          parts.push(
+            `<rect class="bar" x="${bx.toFixed(1)}" y="${barTop.toFixed(1)}" ` +
+              `width="${Math.max(1, barWidth - 1).toFixed(1)}" height="${h.toFixed(1)}" ` +
+              `style="fill:${s.color}"/>`
+          );
+        }
+      });
+    } else {
+      for (const s of panel.series) {
+        if (!s.points.length) continue;
+        const d = s.points
+          .map((point, index) => `${index ? "L" : "M"}${x(point.t).toFixed(1)} ${y(point.v).toFixed(1)}`)
+          .join(" ");
+        parts.push(
+          `<path class="line" d="${d}" fill="none" stroke-width="1.5" stroke-linejoin="round" ` +
+            `style="stroke:${s.color}"/>`
+        );
+      }
+    }
+    y0 = plotBottom + gap;
+  }
+  // The time axis, once, under the last panel; the end labels stay inside.
+  const axisY = height - bottom;
+  for (const tick of timeTicks(start, end)) {
+    const xx = x(tick.t);
+    const anchor = xx - left < 16 ? "start" : width - right - xx < 16 ? "end" : "middle";
+    parts.push(
+      `<line x1="${xx.toFixed(1)}" x2="${xx.toFixed(1)}" y1="${firstPlotTop}" y2="${axisY}" ` +
+        `stroke="currentColor" stroke-opacity=".08"/>` +
+        `<text x="${xx.toFixed(1)}" y="${axisY + 13}" text-anchor="${anchor}" fill="currentColor" ` +
+        `fill-opacity=".7">${escapeXml(tick.label)}</text>`
+    );
+  }
+  parts.push("</svg>");
+  return parts.join("");
 }
 
 /** What the list currently shows, as one string. Home Assistant hands the card
@@ -624,7 +931,9 @@ function serviceFor(entityId, value) {
 if (typeof module !== "undefined") {
   module.exports = {
     textFor, groupOf, formatState, matchesFilter, collectRows, stripDeviceName,
-    signature, controlGroupOf, controlRows, widgetFor, pickGraphs, graphConfig,
+    signature, controlGroupOf, controlRows, widgetFor, pickGraphs,
+    graphRequest, graphWindow, historySeries, statisticsSeries, niceScale, timeTicks,
+    chartSvg, formatNumber, formatTick, escapeXml, HISTORY_HOURS, STATISTICS_DAYS,
     languageOf,
     pickByPatterns, serviceFor, pickOverview, pickQuickControls, hasNumber, structureOf,
     ACCESSORY_PATTERN, accessoryAnswer,
@@ -722,6 +1031,16 @@ if (typeof customElements !== "undefined") {
       line-height: 1.45; padding-bottom: 4px;
     }
     .graphs { display: grid; gap: 16px; grid-template-columns: repeat(auto-fill, minmax(420px, 1fr)); }
+    .chart { position: relative; min-height: 60px; }
+    .chart svg { display: block; width: 100%; height: auto; }
+    .chart .legend { font-weight: 500; }
+    .chart .tip {
+      position: absolute; top: 24px; pointer-events: none; padding: 6px 8px; border-radius: 6px;
+      background: var(--ha-card-background, var(--card-background-color, #fff));
+      box-shadow: 0 1px 4px rgba(0,0,0,.25); font-size: .8em; line-height: 1.4; white-space: nowrap;
+    }
+    .chart .cursor { position: absolute; top: 22px; bottom: 18px; width: 1px; pointer-events: none;
+      background: var(--secondary-text-color, #888); opacity: .6; }
     /* The performance tab fills two columns itself, so each graph keeps its
        own height and the next one follows directly under it. */
     .graphs.flow { grid-template-columns: repeat(2, minmax(0, 1fr)); align-items: start; }
@@ -771,6 +1090,162 @@ if (typeof customElements !== "undefined") {
   //: Where the chosen tab is remembered, so a reload comes back to it.
   const TAB_STORAGE = "nibe-easyconf-tab";
 
+  /** One graph: a card with a title and the chart drawn into it, fed by the
+   *  recorder over the websocket and kept until its window is due again. The
+   *  chart is SVG text from chartSvg, redrawn at the container's width. */
+  class GraphBox {
+    constructor(graph, labels, text) {
+      this.graph = graph;
+      this.labels = labels;
+      this.answer = null;
+      this.fetched = 0;
+      this.error = null;
+      this.loading = false;
+      this.width = 0;
+      this.el = document.createElement("div");
+      this.el.className = "card";
+      const heading = document.createElement("h3");
+      heading.textContent = text[graph.title];
+      this.chart = document.createElement("div");
+      this.chart.className = "chart";
+      this.el.append(heading, this.chart);
+      this.chart.addEventListener("mousemove", (event) => this.hover(event));
+      this.chart.addEventListener("mouseleave", () => this.hover(null));
+      if (typeof ResizeObserver !== "undefined") {
+        this.observer = new ResizeObserver(() => {
+          if (this.chart.clientWidth && this.chart.clientWidth !== this.width) this.draw();
+        });
+        this.observer.observe(this.chart);
+      }
+    }
+
+    dispose() {
+      if (this.observer) this.observer.disconnect();
+    }
+
+    due(now) {
+      const keep = this.graph.statistic ? STATISTICS_REFRESH_MS : HISTORY_REFRESH_MS;
+      return !this.fetched || now - this.fetched > keep;
+    }
+
+    /** Ask the recorder when the window is due, and draw what came back. */
+    async refresh(hass, text, force = false) {
+      this.hass = hass;
+      this.text = text;
+      if (this.loading || (!force && !this.due(Date.now()))) return;
+      if (!hass || typeof hass.callWS !== "function") {
+        this.error = new Error("no websocket");
+        this.draw();
+        return;
+      }
+      this.loading = true;
+      try {
+        this.answer = await hass.callWS(graphRequest(this.graph, Date.now()));
+        this.error = null;
+      } catch (err) {
+        this.error = err;
+      } finally {
+        this.loading = false;
+        this.fetched = Date.now();
+      }
+      this.draw();
+    }
+
+    /** The series as chartSvg wants them: one panel per unit, in the order
+     *  the entities were picked; a history series runs on to the value the
+     *  entity shows right now. */
+    panels(now) {
+      const graph = this.graph;
+      const groups = new Map();
+      graph.entities.forEach((entityId, index) => {
+        const label = this.labels[entityId] || { name: entityId, unit: "" };
+        let points = graph.statistic
+          ? statisticsSeries(this.answer, entityId, graph.statistic)
+          : historySeries(this.answer, entityId);
+        if (!graph.statistic && this.hass) {
+          const stateObj = this.hass.states[entityId];
+          const live = stateObj ? Number(stateObj.state) : NaN;
+          if (Number.isFinite(live) && points.length) points = [...points, { t: now, v: live }];
+        }
+        const unit = graph.statistic === "mean" ? "" : label.unit;
+        if (!groups.has(unit)) groups.set(unit, { unit, series: [] });
+        groups.get(unit).series.push({
+          name: label.name,
+          color: SERIES_COLORS[index % SERIES_COLORS.length],
+          points,
+          bars: graph.statistic === "change",
+        });
+      });
+      return [...groups.values()];
+    }
+
+    draw() {
+      const text = this.text || {};
+      const now = Date.now();
+      this.width = this.chart.clientWidth || 600;
+      if (this.error && !this.answer) {
+        this.chart.textContent = text.graphError || "";
+        this.chart.classList.add("empty");
+        return;
+      }
+      const panels = this.panels(now);
+      const window_ = graphWindow(this.graph, now);
+      const svg = chartSvg({ ...window_, width: this.width, panels, title: this.el.firstChild.textContent });
+      this.chart.classList.remove("empty");
+      if (!svg) {
+        this.chart.textContent = this.answer ? text.graphNoData || "" : "";
+        return;
+      }
+      // chartSvg escapes every string that came from Home Assistant.
+      this.chart.innerHTML = svg;
+      this.panelsDrawn = panels;
+      this.window = window_;
+    }
+
+    /** The values under the pointer, written out beside it. */
+    hover(event) {
+      const old = this.chart.querySelectorAll(".tip, .cursor");
+      old.forEach((node) => node.remove());
+      if (!event || !this.panelsDrawn || !this.window) return;
+      const rect = this.chart.getBoundingClientRect();
+      const svg = this.chart.querySelector("svg");
+      if (!svg) return;
+      const scale = svg.viewBox.baseVal.width / rect.width;
+      const px = (event.clientX - rect.left) * scale;
+      // The plot starts where the first gridline does.
+      const grid = svg.querySelector("line");
+      const left = grid ? Number(grid.getAttribute("x1")) : 48;
+      const plotWidth = svg.viewBox.baseVal.width - left - 10;
+      const share = Math.min(1, Math.max(0, (px - left) / plotWidth));
+      const t = this.window.start + share * (this.window.end - this.window.start);
+      const lines = [];
+      for (const panel of this.panelsDrawn) {
+        for (const s of panel.series) {
+          let nearest = null;
+          for (const point of s.points) {
+            if (point.t <= t) nearest = point;
+            else break;
+          }
+          if (nearest) lines.push(`${s.name}: ${formatNumber(nearest.v, panel.unit)}`);
+        }
+      }
+      if (!lines.length) return;
+      const when = new Date(t);
+      const stamp = this.graph.statistic
+        ? `${when.getDate()}/${when.getMonth() + 1}`
+        : `${pad2(when.getHours())}:${pad2(when.getMinutes())}`;
+      const tip = document.createElement("div");
+      tip.className = "tip";
+      tip.textContent = `${stamp}  ${lines.join("  ·  ")}`;
+      const cursor = document.createElement("div");
+      cursor.className = "cursor";
+      const cursorLeft = (event.clientX - rect.left);
+      cursor.style.left = `${cursorLeft}px`;
+      tip.style.left = `${Math.min(cursorLeft + 8, Math.max(0, rect.width - 260))}px`;
+      this.chart.append(cursor, tip);
+    }
+  }
+
   /** Shared rendering: one instance per card or panel. */
   class NibeEasyconfView {
     constructor(root) {
@@ -787,6 +1262,9 @@ if (typeof customElements !== "undefined") {
       //: entity id -> explanation, kept over an entity's quiet spells.
       this.descriptions = new Map();
       this.graphSignature = null;
+      //: graph key -> GraphBox, for the performance tab and the overview.
+      this.graphBoxes = new Map();
+      this.overviewBoxes = new Map();
       this.overviewSignature = null;
       this.quickSignature = null;
       this.overviewGraphSignature = null;
@@ -794,8 +1272,6 @@ if (typeof customElements !== "undefined") {
       this.quickWidgets = new Map();
       this.readingTiles = new Map();
       this.statusChips = new Map();
-      this.graphCards = [];
-      this.overviewCards = [];
       this.explained = new Set();
     }
 
@@ -1092,15 +1568,14 @@ if (typeof customElements !== "undefined") {
     }
 
     /** One graph on the overview: the circuit over the last day. */
-    async renderOverviewGraph(rows, text) {
+    renderOverviewGraph(rows, text) {
       const temps = pickGraphs(rows).filter((graph) => graph.key === "temps");
       const structure = temps.map((graph) => graph.entities.join(",")).join("|");
-      if (structure === this.overviewGraphSignature) {
-        for (const card of this.overviewCards) card.hass = this.hass;
-        return;
+      if (structure !== this.overviewGraphSignature) {
+        this.overviewGraphSignature = structure;
+        this.fillGraphs(this.overviewGraphs, temps, rows, text, this.overviewBoxes);
       }
-      this.overviewGraphSignature = structure;
-      this.overviewCards = await this.fillGraphs(this.overviewGraphs, temps, text);
+      for (const box of this.overviewBoxes.values()) box.refresh(this.hass, text);
     }
 
     /* ----------------------------------------------------------- controls */
@@ -1296,33 +1771,25 @@ if (typeof customElements !== "undefined") {
 
     /* ------------------------------------------------------------- graphs */
 
-    async renderGraphs(rows, text) {
+    renderGraphs(rows, text) {
       const graphs = pickGraphs(rows);
       const structure = graphs.map((graph) => `${graph.key}:${graph.entities.join(",")}`).join("|");
-      if (structure === this.graphSignature) {
-        for (const card of this.graphCards) card.hass = this.hass;
-        return;
+      if (structure !== this.graphSignature) {
+        this.graphSignature = structure;
+        this.fillGraphs(this.graphsBody, graphs, rows, text, this.graphBoxes);
       }
-      this.graphSignature = structure;
-      this.graphCards = await this.fillGraphs(this.graphsBody, graphs, text);
+      for (const box of this.graphBoxes.values()) box.refresh(this.hass, text);
     }
 
-    /** Put Home Assistant's own history and statistics cards in a container.
-     *  They are reached the way every custom card reaches them; if that ever
-     *  fails the graphs are left out, since the page is useful without them. */
-    async fillGraphs(container, graphs, text) {
+    /** Build one GraphBox per graph in a container, in two hand-filled columns
+     *  on the performance tab: a grid row is as tall as its tallest card, which
+     *  would leave a day of temperatures stretched out beside a taller graph
+     *  instead of letting the next one up. */
+    fillGraphs(container, graphs, rows, text, boxes) {
+      for (const box of boxes.values()) box.dispose();
+      boxes.clear();
       container.innerHTML = "";
-      if (!graphs.length) return [];
-      let helpers = null;
-      try {
-        helpers = window.loadCardHelpers ? await window.loadCardHelpers() : null;
-      } catch (err) {
-        helpers = null;
-      }
-      if (!helpers) return [];
-      // Two columns filled by hand rather than by the grid: a grid row is as
-      // tall as its tallest card, which would leave a day of temperatures
-      // stretched out beside a taller graph instead of letting the next one up.
+      if (!graphs.length) return;
       const flow = container.classList.contains("flow");
       const columns = [];
       if (flow) {
@@ -1333,18 +1800,19 @@ if (typeof customElements !== "undefined") {
           columns.push(column);
         }
       }
-      const cards = [];
+      const labels = {};
+      for (const row of rows) {
+        const stateObj = this.hass.states[row.entityId];
+        labels[row.entityId] = {
+          name: row.name,
+          unit: (stateObj && stateObj.attributes.unit_of_measurement) || "",
+        };
+      }
       graphs.forEach((graph, index) => {
-        try {
-          const card = helpers.createCardElement(graphConfig(graph, text));
-          card.hass = this.hass;
-          (columns.length ? columns[index % columns.length] : container).appendChild(card);
-          cards.push(card);
-        } catch (err) {
-          // One graph the frontend cannot build must not take the others.
-        }
+        const box = new GraphBox(graph, labels, text);
+        (columns.length ? columns[index % columns.length] : container).appendChild(box.el);
+        boxes.set(graph.key, box);
       });
-      return cards;
     }
 
     /* --------------------------------------------------------- all values */
@@ -1475,6 +1943,10 @@ if (typeof customElements !== "undefined") {
       this.view.lastSignature = null;
       this.view.controlSignature = null;
       this.view.graphSignature = null;
+      for (const box of this.view.graphBoxes.values()) box.dispose();
+      this.view.graphBoxes.clear();
+      for (const box of this.view.overviewBoxes.values()) box.dispose();
+      this.view.overviewBoxes.clear();
       this.view.overviewSignature = null;
       this.view.quickSignature = null;
       this.view.overviewGraphSignature = null;

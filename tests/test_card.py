@@ -276,19 +276,150 @@ def test_a_pump_without_a_coefficient_of_performance_gets_no_such_graph():
     assert "cop" not in keys
 
 
-def test_counters_are_drawn_from_the_statistics_and_the_rest_from_history():
-    configs = _run(
+def test_counters_are_asked_from_the_statistics_and_the_rest_from_the_history():
+    """The page draws its own graphs from the recorder's websocket API: a day
+    of readings from the history, a month of counters from the long-term
+    statistics - nothing that needs a dashboard to have been loaded (PR #2)."""
+    requests = _run(
         GRAPH_ROWS
-        + "const t = c.textFor('sv');"
-        + "console.log(JSON.stringify(c.pickGraphs(rows).map(g => c.graphConfig(g, t))))"
+        + "const now = Date.UTC(2026, 11, 4, 12, 30);"
+        + "console.log(JSON.stringify(c.pickGraphs(rows).map(g => c.graphRequest(g, now))))"
     )
-    temps, _compressor, cop, energy = configs
-    assert temps["type"] == "history-graph" and temps["hours_to_show"] == 24
-    assert temps["title"] == "Temperaturer, ett dygn"
-    assert energy["type"] == "statistics-graph"
-    assert energy["stat_types"] == ["change"] and energy["chart_type"] == "bar"
-    assert energy["period"] == "day" and energy["days_to_show"] == 30
-    assert cop["stat_types"] == ["mean"] and cop["chart_type"] == "line"
+    temps, _compressor, cop, energy = requests
+    assert temps["type"] == "history/history_during_period"
+    assert temps["entity_ids"] == ["sensor.bt50", "sensor.bt1", "sensor.bt2", "sensor.bt3"]
+    assert temps["minimal_response"] is True and temps["no_attributes"] is True
+    assert temps["significant_changes_only"] is False
+    assert temps["start_time"] == "2026-12-03T12:30:00.000Z"
+    assert temps["end_time"] == "2026-12-04T12:30:00.000Z"
+    assert energy["type"] == "recorder/statistics_during_period"
+    assert energy["statistic_ids"] == ["sensor.out", "sensor.in"]
+    assert energy["period"] == "day" and energy["types"] == ["change"]
+    assert cop["types"] == ["mean"]
+    # Thirty days of day periods, the first starting at a local midnight.
+    assert energy["start_time"] < energy["end_time"]
+
+
+def test_history_answers_become_series_in_both_shapes():
+    """The compressed form carries `s` and `lc` (seconds), with `lu` only when
+    it differs; the full form `state` and `last_updated`. Words are skipped."""
+    points = _run(
+        "console.log(JSON.stringify(c.historySeries({"
+        "  'sensor.bt1': ["
+        "    {s: '14.2', lc: 1764800000, lu: 1764800100},"
+        "    {s: 'unavailable', lc: 1764800200},"
+        "    {s: '13.9', lc: 1764800300},"
+        "    {state: '13.5', last_updated: '2026-12-04T00:00:00+00:00'},"
+        "  ]}, 'sensor.bt1')))"
+    )
+    assert points == [
+        {"t": 1764800100000, "v": 14.2},
+        {"t": 1764800300000, "v": 13.9},
+        {"t": 1796342400000, "v": 13.5},  # 2026-12-04T00:00Z
+    ]
+    assert _run("console.log(JSON.stringify(c.historySeries({}, 'sensor.none')))") == []
+
+
+def test_statistics_answers_become_one_point_per_day():
+    points = _run(
+        "console.log(JSON.stringify(c.statisticsSeries({"
+        "  'sensor.out': ["
+        "    {start: 1764716400000, end: 1764802800000, change: 41.2},"
+        "    {start: 1764802800000, end: 1764889200000, change: null},"
+        "    {start: 1764889200000, end: 1764975600000, change: 38.0},"
+        "  ]}, 'sensor.out', 'change')))"
+    )
+    assert points == [{"t": 1764716400000, "v": 41.2}, {"t": 1764889200000, "v": 38.0}]
+
+
+def test_the_value_axis_lands_on_round_numbers():
+    scales = _run(
+        """console.log(JSON.stringify([
+          c.niceScale(18.3, 23.9, 4), c.niceScale(20, 20),
+          c.niceScale(0, 0.37, 4), c.niceScale(NaN, 1),
+        ]))"""
+    )
+    assert scales[0] == {"min": 18, "max": 24, "ticks": [18, 20, 22, 24]}
+    assert scales[1]["min"] < 20 < scales[1]["max"]  # a flat series still gets a band
+    assert scales[2]["ticks"][0] == 0 and scales[2]["max"] >= 0.37
+    assert scales[3] == {"min": 0, "max": 1, "ticks": [0, 1]}
+
+
+def test_the_time_axis_marks_round_hours_over_a_day_and_days_over_a_month():
+    ticks = _run(
+        "const day = 24 * 3600 * 1000; const now = Date.now();"
+        "console.log(JSON.stringify(["
+        "c.timeTicks(now - day, now).map(t => t.label),"
+        "c.timeTicks(now - 30 * day, now).map(t => t.label)]))"
+    )
+    hours, days = ticks
+    assert 5 <= len(hours) <= 7 and all(label.endswith(":00") for label in hours)
+    assert all(int(label[:2]) % 4 == 0 for label in hours)
+    assert 5 <= len(days) <= 7 and all("/" in label for label in days)
+
+
+def test_the_chart_is_svg_with_a_line_per_series_a_panel_per_unit_and_escaped_names():
+    svg = _run(
+        """const now = Date.now(); const day = 24 * 3600 * 1000;
+        const pts = (v) => [{t: now - day, v}, {t: now - day / 2, v: v + 1}, {t: now, v: v + 0.5}];
+        console.log(JSON.stringify(c.chartSvg({
+          start: now - day, end: now, width: 600, title: 'Temperaturer',
+          panels: [
+            {unit: '°C', series: [{name: '<b>Ute</b>', color: '#4269d0', points: pts(3)},
+                                  {name: 'Framledning', color: '#efb118', points: pts(30)}]},
+            {unit: 'Hz', series: [{name: 'Kompressorfrekvens', color: '#ff725c', points: pts(40)}]},
+          ],
+        })))"""
+    )
+    assert svg.startswith("<svg") and svg.endswith("</svg>")
+    assert svg.count('<path class="line"') == 3
+    assert "&lt;b&gt;Ute&lt;/b&gt;" in svg and "<b>" not in svg
+    assert "°C" in svg and "Hz" in svg
+    # Two panels: two legends, two sets of gridlines, one time axis at the bottom.
+    assert svg.count("<circle") == 3
+    # The last value stands beside the name.
+    assert "Framledning 30.5 °C" in svg
+
+
+def test_counters_are_bars_side_by_side_per_day():
+    svg = _run(
+        """const now = Date.now(); const day = 24 * 3600 * 1000;
+        const start = now - 30 * day;
+        const days = (v) => [0, 1, 2].map(i => ({t: start + i * day, v: v + i}));
+        console.log(JSON.stringify(c.chartSvg({
+          start, end: now, width: 600,
+          panels: [{unit: 'kWh', series: [
+            {name: 'Producerat', color: '#4269d0', points: days(40), bars: true},
+            {name: 'Förbrukat', color: '#efb118', points: days(10), bars: true},
+          ]}],
+        })))"""
+    )
+    assert svg.count('<rect class="bar"') == 6
+    assert "<path" not in svg
+    assert "kWh" in svg
+
+
+def test_an_empty_chart_is_nothing_at_all():
+    svg = _run(
+        "console.log(JSON.stringify(c.chartSvg({start: 0, end: 1, width: 600,"
+        "  panels: [{unit: '°C', series: [{name: 'x', color: '#000', points: []}]}]})))"
+    )
+    assert svg == ""
+
+
+def test_readings_are_formatted_by_their_size():
+    texts = _run(
+        "console.log(JSON.stringify([c.formatNumber(0.1234, '°C'), c.formatNumber(21.37, '°C'),"
+        " c.formatNumber(1234.5, 'kWh'), c.formatNumber(3.456, ''), c.formatNumber(NaN, 'h')]))"
+    )
+    # Temperatures are read to a decimal, energy to one, power to two; a unit
+    # nobody listed goes by the size of the number.
+    assert texts == ["0.1 °C", "21.4 °C", "1234.5 kWh", "3.46", ""]
+    ticks = _run(
+        "console.log(JSON.stringify([c.formatTick(20, 10, '°C'), c.formatTick(0.5, 0.5, ''),"
+        " c.formatTick(-300, 100, 'DM'), c.formatTick(0.25, 0.25, 'kW')]))"
+    )
+    assert ticks == ["20 °C", "0.5", "-300 DM", "0.25 kW"]
 
 
 def test_a_control_writes_through_its_own_service():

@@ -541,8 +541,13 @@ straight to the pump; the page never waits for a dialog.
 
 **Performance.** The graphs in full: the circuit's temperatures and the
 compressor over the last day, the energy counters per day for a month, and the
-coefficient of performance. They are drawn by Home Assistant's own history and
-statistics cards, and a pump that reports none of it simply has no such tab.
+coefficient of performance. The page draws them itself, as SVG, from what the
+recorder answers over the websocket - a day of readings from the history, a
+month of counters from the long-term statistics - one axis per unit, a legend
+with the last value, and the values under the pointer. Nothing in them needs a
+dashboard to have been loaded in the tab, which is where Home Assistant's own
+history and statistics cards fell short when the page was opened from the
+sidebar on a fresh tab. A pump that reports none of it simply has no such tab.
 
 **All values**, last. It opens with **accessories registered**: what the pump
 answers about its own modules - a pool, an exhaust air module, a room unit, an

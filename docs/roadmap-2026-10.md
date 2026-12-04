@@ -150,6 +150,8 @@ Ansträngning: S. Risk: ingen. Beroenden: inga. Belägg: diagnostics.py:13 till 
 
 ### Dashboard
 
+Sedan 1.16.0 ritar sidan sina grafer själv ur recorderns websocket-API (historik och långtidsstatistik) i stället för genom Home Assistants kort, som krävde en laddad dashboard i fliken (PR #2). R17 till R20 bygger på den motorn.
+
 #### R17: Dygnsremsan: vad pumpen gjorde när
 
 **Problem.** Frågan "varför var igår dyrt" har inget svar på sidan: Status-registret (31029/43086) säger värme, varmvatten, pool, kyla eller av just nu, och dess historia finns i recordern, men ingen ritar den. **Lösning.** En remsa över de senaste 24 timmarna, färgad per status ur `history/history_during_period` över websocket, under statuschipen på översikten, med avfrostning och tillsats som streck ovanpå där registren finns. Byggd i kortet med samma rena hjälpare för segmenteringen, testade i node. **Nytta.** Alla: dygnet i en blick; den som bytt elavtal ser om varmvattnet gick på dyra timmar.
